@@ -31,6 +31,7 @@ from pgwarden_mcp.policy import TablePolicy
 from pgwarden_mcp.policy import build_default_policy_config
 from pgwarden_mcp.policy import load_policy_config
 from pgwarden_mcp.policy import parse_policy_config
+from pgwarden_mcp.policy.models import AccessMode
 
 
 def config_with(tables: Dict[str, Any], **database_overrides: Any) -> Dict[str, Any]:
@@ -365,6 +366,91 @@ def test_the_empty_schema_list_is_reported_before_the_table_schema_mismatch():
 def test_the_default_schema_list_and_an_explicit_one_are_both_accepted():
     assert parse_policy_config(config_with({"customers": {}})).databases["main"].allowed_schemas == ["public"]
     assert parse_policy_config(config_with({"customers": {}}, allowed_schemas=["*"])).databases["main"].allowed_schemas == ["*"]
+
+
+# --- access_mode ------------------------------------------------------------
+
+
+def test_unrestricted_alone_is_accepted():
+    """No other database-level rule is set, so there is nothing to silently skip.
+
+    Built by hand rather than through ``config_with``: that helper always writes a
+    ``tables`` key (even as ``{}``), and ``tables`` is one of the fields the validator
+    checks by *presence in* ``model_fields_set``, not by value - so an empty ``tables: {}``
+    written explicitly would already count as "carrying a rule".
+    """
+    config = parse_policy_config({"databases": {"main": {"connection_url": "postgresql://u@h/d", "access_mode": "unrestricted"}}})
+    assert config.databases["main"].access_mode == AccessMode.UNRESTRICTED
+
+
+def test_access_mode_unset_is_accepted_and_defaults_to_none():
+    config = parse_policy_config(config_with({}))
+    assert config.databases["main"].access_mode is None
+
+
+def test_restricted_alongside_real_policy_rules_is_accepted():
+    """`restricted` is the mode meant to carry rules; it must not be second-guessed."""
+    config = parse_policy_config(
+        config_with({"customers": {"columns": {"mode": "exclude", "list": ["ssn"]}}}, access_mode="restricted", mask_salt="somesalt")
+    )
+    assert config.databases["main"].access_mode == AccessMode.RESTRICTED
+    assert config.databases["main"].tables["customers"].columns.mode == "exclude"
+
+
+def test_unrestricted_with_tables_is_rejected():
+    message = message_of({"customers": {}}, access_mode="unrestricted")
+
+    assert "access_mode: unrestricted" in message
+    assert "tables" in message
+    assert "Remove tables" in message
+    assert "set access_mode: restricted" in message
+
+
+def test_unrestricted_with_mask_salt_is_rejected():
+    """``tables={}`` from ``config_with`` is itself explicit, so it is named too - only
+    ``mask_salt`` being present is asserted here; see ``test_unrestricted_alone_is_accepted``
+    for why an empty ``tables`` still counts."""
+    message = message_of({}, access_mode="unrestricted", mask_salt="somesalt")
+
+    assert "access_mode: unrestricted" in message
+    assert "mask_salt" in message
+    assert "Remove " in message
+    assert "set access_mode: restricted" in message
+
+
+def test_unrestricted_with_an_explicitly_set_allowed_schemas_is_rejected():
+    """`allowed_schemas` defaults to `["public"]`, so only writing it out counts as setting it.
+
+    Mirrors the ``model_fields_set`` distinction the ``_warn_about_unused_catalog_allowlist``
+    test above already exercises for a different field: the default value looks identical to
+    an operator writing it explicitly, but only the latter should be treated as a real rule.
+    """
+    message = message_of({}, access_mode="unrestricted", allowed_schemas=["public"])
+
+    assert "access_mode: unrestricted" in message
+    assert "allowed_schemas" in message
+    assert "Remove " in message
+
+
+def test_unrestricted_with_tables_and_mask_salt_names_both_in_one_message():
+    message = message_of({"customers": {}}, access_mode="unrestricted", mask_salt="somesalt")
+
+    assert "tables" in message
+    assert "mask_salt" in message
+    assert "Remove tables, mask_salt" in message
+
+
+def test_the_rejection_message_still_carries_the_database_location_prefix():
+    """The alias is not in the raised ValueError's own text - only the loader's location prefix supplies it.
+
+    Mirrors the two-part assertion in
+    ``test_a_cross_field_validation_error_does_not_echo_the_connection_url`` for a different
+    model-level validator on the same class: the location and the message text are checked
+    separately because pydantic inserts its own "Value error, " marker between them.
+    """
+    message = message_of({"customers": {}}, access_mode="unrestricted")
+    assert "databases.main: " in message
+    assert "access_mode: unrestricted runs this database with no policy engine at all" in message
 
 
 # --- warnings: config that is suspicious but has a legitimate reading -----

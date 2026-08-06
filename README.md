@@ -232,6 +232,7 @@ Unknown keys are rejected, so a typo fails at startup instead of silently disabl
 | Field | Type | Default | Meaning |
 |-------|------|---------|---------|
 | `connection_url` | string | *required* | libpq connection URI. Must not be empty. Use `${VAR}` for the password. Held as a secret internally and never returned by any tool, logged, or echoed into a validation error. |
+| `access_mode` | `unrestricted` \| `restricted` | inherits `--access-mode` | Per-database override of the server's access mode. See [Per-database access mode](#per-database-access-mode) - in short, `unrestricted` means this database gets no policy engine at all, so it may not also set any other field in this table. |
 | `default_row_limit` | integer > 0 | `500` | `LIMIT` injected when an agent's query has none (or has `LIMIT ALL`). |
 | `max_row_limit` | integer > 0 | `5000` | Ceiling. A larger literal `LIMIT` is clamped down to it. Must be >= `default_row_limit`. |
 | `enforce_row_limits` | boolean | `true` | Turns row limit injection and clamping off entirely - and, with it, the blanket refusal of cursors. |
@@ -288,8 +289,8 @@ Reading `pg_stats` does *not* give access to the sample values it carries; see [
 
 ### Contradictions rejected at load time
 
-Beyond the per-field validation above, six combinations are refused when the file is read, because each one is a rule that would either never apply, make a table unqueryable, or read as a restriction while silently granting access.
-Each raises a startup error naming the table, the column and the fix.
+Beyond the per-field validation above, seven combinations are refused when the file is read, because each one is a rule that would either never apply, make a table unqueryable, or read as a restriction while silently granting access.
+Each raises a startup error naming the table (or database), the column (or field) and the fix.
 
 | Config | Why it is rejected |
 |--------|--------------------|
@@ -299,6 +300,7 @@ Each raises a startup error naming the table, the column and the fix.
 | An unquoted `strategy: null` | In YAML that is the absent value, not the `null` masking strategy. Quote it - `strategy: "null"`. |
 | `columns.mode: all` with a non-empty `columns.list` | `mode: all` makes every column readable and ignores the list, so the named columns stay readable while the config reads as though they were restricted. Use `include` or `exclude`, or delete the list. |
 | `allowed_schemas: []` | A relation is matched against `allowed_schemas` before any per-table rule, so an empty list rejects every table reference - including the tables listed under `tables`. List the schemas to read, or `['*']` for all. |
+| `access_mode: unrestricted` alongside `tables`, `allowed_schemas`, `mask_salt` or any other policy-only field on the same database | `unrestricted` means this database gets no policy engine at all - the engine only understands `SELECT`, so a rule written here would silently never apply to the `INSERT` / `UPDATE` / `DELETE` the database actually allows. Remove the policy fields, or set `access_mode: restricted` to keep them. See [Per-database access mode](#per-database-access-mode). |
 
 The second one is enforced twice: once by the config model and again when the policy engine is constructed, so it holds even for a policy built in code rather than loaded from YAML.
 
@@ -389,7 +391,7 @@ Each key under `databases` is an alias.
 Every alias gets its own connection pool and its own policy engine; nothing is shared between them, including `mask_salt`.
 Every pool is warmed at startup and otherwise created on first use; a database that is unreachable is logged and retried on the next call rather than preventing the server from starting.
 
-- **`list_databases`** returns each alias with its `allowed_schemas`, allowed tables, `system_catalog_access`, `default_row_limit` and `max_row_limit`. It reads configuration only: it never connects to a database and never returns a connection URL.
+- **`list_databases`** returns each alias with its *effective* `access_mode`, a `policy_enforced` boolean, `allowed_schemas`, allowed tables, `system_catalog_access`, `default_row_limit` and `max_row_limit`. It reads configuration only: it never connects to a database and never returns a connection URL.
 - **Every database-touching tool takes an optional `database` parameter.** With exactly one database configured it can be omitted. With several configured, omitting it is an error that names the valid aliases so the model can retry: `This server is configured with 2 databases, so the 'database' parameter is required. Valid values: analytics, support. Call list_databases for details about each one.` An unknown alias is reported the same way, and never with a connection URL attached.
 
 ```yaml
@@ -403,6 +405,67 @@ databases:
     tables:
       tickets: {}
 ```
+
+### Per-database access mode
+
+Each database under `databases` can set its own `access_mode`, independent of the others:
+
+```yaml
+databases:
+  dev:
+    connection_url: "${DEV_URI}"
+    access_mode: unrestricted    # no policy rules permitted below
+
+  prod:
+    connection_url: "${PROD_URI}"
+    access_mode: restricted
+    allowed_schemas: [public]
+    tables:
+      customers:
+        mask:
+          email: {strategy: email}
+```
+
+This lets one server serve a writable development database and a policy-guarded production database side by side.
+
+`access_mode: unrestricted` means the database is **completely unpoliced**: no policy engine is built for it at all, it gets a plain read/write SQL driver, and none of the checks in [What is enforced, and where](#what-is-enforced-and-where) run against it (subject to the CLI floor below). Because of that, an unrestricted database may not also carry any policy-only field - `tables`, `allowed_schemas`, `default_row_limit`, `max_row_limit`, `enforce_row_limits`, `system_catalog_access`, `allowed_system_catalogs` or `mask_salt`. Setting any of those alongside `access_mode: unrestricted` is a config-load error: the policy engine only understands `SELECT`, so a rule written for an unpoliced database would silently never apply to the `INSERT` / `UPDATE` / `DELETE` it actually allows, and the validator would rather stop the server at load time than let that fail open.
+
+`access_mode: restricted`, or leaving the field unset entirely under a policy file, keeps the database policy-enforced exactly as described in the rest of this document. Unset is not the same as `unrestricted`: a database with no `access_mode` at all still gets the full policy engine even under the server's default `--access-mode=unrestricted`, because supplying `--config` selects the parsing driver regardless (see [`--config` implies read-only](#configuration-traps)). The only way to get an unpoliced database is to write `access_mode: unrestricted` explicitly.
+
+**The `--access-mode` CLI flag is a floor, never a ceiling.** A per-database `access_mode` can only tighten it, never loosen it:
+
+| CLI `--access-mode` | database `access_mode` | result |
+|---|---|---|
+| `restricted` | `unrestricted` | still read-only and policy-checked - the flag wins |
+| `unrestricted` | `restricted` | policy-enforced, read-only |
+| `unrestricted` | `unrestricted` | unpoliced, read/write |
+| `unrestricted` | unset | policy-enforced, read-only (unchanged pre-existing behaviour) |
+
+`--access-mode=restricted` therefore remains a reliable blanket kill switch: no policy file can hand write access back to a database once the flag says restricted.
+
+`list_databases` reports the *effective* `access_mode` for each alias - after the floor above is applied - plus a `policy_enforced` boolean, alongside the fields it already returns.
+
+### Hot reload via SIGHUP
+
+An operator can edit the policy file and send the running server process `SIGHUP` to reload it without a restart:
+
+```bash
+kill -HUP <pid>
+# or, containerized:
+docker kill -s HUP <container>
+```
+
+There is deliberately **no MCP tool** for this. Changing an agent's own guardrails stays an operator action off the agent's clock - the agent being guarded gets no lever on the timing of its own constraints.
+
+Reload is only wired up when the server was started with `--config` / `PGWARDEN_CONFIG` in the first place. A bare `PGWARDEN_DATABASE_URI` run has no policy file to reread - the `SIGHUP` handler is not even registered - so sending the signal does nothing.
+
+**Reload fails closed.** The new file is fully read, `${VAR}`-interpolated and validated - the same [load-time checks](#contradictions-rejected-at-load-time) a fresh startup runs - *before* anything about the running server changes. If the edit is broken (bad YAML, an unset `${VAR}`, a validation error such as the `access_mode: unrestricted` contradiction above), the reload is aborted, logged as an error, and the previously running policy stays in effect, untouched. Nothing is ever applied partially.
+
+**Pools are reused when possible.** A database whose `connection_url` did not change keeps its existing connection pool - no dropped connections, no reconnect. Only a database whose DSN changed gets a fresh pool, and its old one is closed only after the new one is in place. Databases added to or removed from the file between reloads are picked up and torn down the same way.
+
+**In-flight queries are not interrupted.** A query already running finishes under the policy it started with; the new policy takes effect starting with the *next* tool call. Reload never yanks the rug out from under a running statement.
+
+**Known limitation: `readOnlyHint` can go stale.** The `execute_sql` tool's `readOnlyHint` annotation is computed once, when tools are registered at startup, because the MCP spec does not let a tool's annotations change after that. If a reload gives a previously all-restricted server its first effectively-unrestricted database, *enforcement* changes correctly and immediately - but that annotation does not, until the process is restarted. The server logs a warning naming the affected database(s) when this happens. Restart the process for the advertised annotation to catch up; until then, a client that gates behavior on `readOnlyHint` should not treat it as current.
 
 ## Security notes and limitations
 
@@ -613,6 +676,7 @@ If every check fails the summary says so explicitly (`all N checks failed ... No
 - **`required_filters` is not a valid key.** It was the pre-release name of `require_predicate_on` and is refused at startup with a message naming the replacement. There is no deprecated alias, and a config carrying both keys is still an error.
 - **`--config` implies read-only.** A policy can only be enforced by parsing the SQL, so supplying a config file selects the parsing driver even under `--access-mode=unrestricted`. `execute_sql` will then reject DDL and DML - and the policy engine independently refuses any statement kind it does not model, so DML, `COPY`, `PREPARE` and DDL are rejected twice over. This is deliberate; it is also a surprise if you expected `unrestricted` to still write.
 - **Every renamed environment variable keeps its old name working, including `POSTGRES_MCP_MASK_SALT`.** `PGWARDEN_MASK_SALT`, `PGWARDEN_CONFIG`, `PGWARDEN_DATABASE_URI` and `PGWARDEN_INCLUDE_LANGFUSE_TRACE` all fall back to their pre-rename spelling and log a warning naming the replacement. The fallback is a migration aid, not a supported configuration: a future release drops it, so rename the variables rather than relying on it. Note the fallback applies to the variables the server reads directly - a `${POSTGRES_MCP_MASK_SALT}` written *inside* a policy file is an ordinary `${VAR}` interpolation and is read literally, with no aliasing.
+- **A [SIGHUP reload](#hot-reload-via-sighup) can leave `execute_sql`'s advertised `readOnlyHint` stale.** The annotation is fixed at startup and cannot change after that, so if a reload gives a previously all-restricted server its first effectively-unrestricted database, enforcement changes immediately but the annotation lags until the process restarts - the server logs a warning naming the affected database(s) when this happens.
 
 ## Inherited capabilities
 
@@ -649,6 +713,8 @@ Read-only enforcement is not just a flag: because Postgres has no session-level 
 Access modes address *integrity*: what an agent may change.
 The policy layer addresses *confidentiality* and *availability* on top of them - which tables and columns an agent may read, how many rows it may pull back, and whether PII is de-identified on the way out.
 Supplying `--config` selects the same parsing driver that restricted mode uses, so **a policed server is read-only in either access mode**.
+
+This flag is a server-wide default, not a per-database setting - a policy file can tighten it further for individual databases. See [Per-database access mode](#per-database-access-mode).
 
 ### Postgres extension setup
 

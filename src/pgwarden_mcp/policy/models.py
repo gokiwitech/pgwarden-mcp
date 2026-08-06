@@ -17,6 +17,7 @@ no diagnostic pointing back at the config that caused it.
 
 from __future__ import annotations
 
+from enum import Enum
 from typing import Any
 from typing import Dict
 from typing import Iterator
@@ -35,6 +36,21 @@ from pydantic import model_validator
 from .catalogs import DEFAULT_ALLOWED_SYSTEM_CATALOGS
 from .masking import MASK_STRATEGIES
 from .masking import MASK_STRATEGY_NAMES
+
+
+class AccessMode(str, Enum):
+    """SQL access modes for a database.
+
+    ``UNRESTRICTED`` means *unpoliced*: the engine only understands SELECT, so
+    a database that also carried policy rules would have them silently not
+    apply to INSERT, UPDATE or DELETE. ``DatabasePolicy`` enforces the
+    contrapositive - an unrestricted database may not carry those rules -
+    rather than let the config look enforced when it is not.
+    """
+
+    UNRESTRICTED = "unrestricted"
+    RESTRICTED = "restricted"
+
 
 # Matches every table (or schema) name. Used by the permissive fallback policy
 # that preserves the pre-policy behavior of a bare PGWARDEN_DATABASE_URI invocation.
@@ -239,6 +255,31 @@ def _empty_allowed_schemas_message(tables: Dict[str, TablePolicy]) -> str:
     )
 
 
+#: Fields that only mean anything under an enforced policy. Setting any of
+#: these on a database whose access_mode is UNRESTRICTED would look like a
+#: restriction while the engine that would apply it does not exist.
+_POLICED_ONLY_FIELDS = (
+    "tables",
+    "allowed_schemas",
+    "default_row_limit",
+    "max_row_limit",
+    "enforce_row_limits",
+    "system_catalog_access",
+    "allowed_system_catalogs",
+    "mask_salt",
+)
+
+
+def _unrestricted_carries_policy_rules_message(offending: List[str]) -> str:
+    """Explain an ``access_mode: unrestricted`` database that also sets policed-only fields."""
+    listed = ", ".join(offending)
+    return (
+        f"access_mode: unrestricted runs this database with no policy engine at all - the engine only "
+        f"understands SELECT, so a rule written here would silently not apply to INSERT, UPDATE or DELETE. "
+        f"Remove {listed}, or set access_mode: restricted to keep them enforced."
+    )
+
+
 def _unreadable_required_predicate_message(table_name: str, columns: ColumnPolicy, column: str) -> str:
     """Explain a required predicate on a column the table's ``ColumnPolicy`` hides."""
     listed = ", ".join(columns.list)
@@ -266,6 +307,9 @@ class DatabasePolicy(BaseModel):
     # reprs land in logs and tracebacks, and the URL carries the password. Call
     # :meth:`connection_dsn` to hand the real value to a driver.
     connection_url: SecretStr
+    # None = inherit the server's --access-mode flag. UNRESTRICTED opts this
+    # database out of the policy engine entirely; see _POLICED_ONLY_FIELDS.
+    access_mode: Optional[AccessMode] = None  # noqa: UP007
     # Row guardrails.
     default_row_limit: int = Field(default=500, gt=0)
     max_row_limit: int = Field(default=5000, gt=0)
@@ -307,6 +351,22 @@ class DatabasePolicy(BaseModel):
     def mask_salt_value(self) -> Optional[str]:  # noqa: UP007
         """The configured hash salt, unwrapped, or None if there is none."""
         return None if self.mask_salt is None else self.mask_salt.get_secret_value()
+
+    @model_validator(mode="after")
+    def _check_unrestricted_carries_no_policy_rules(self) -> DatabasePolicy:
+        """Reject ``access_mode: unrestricted`` alongside fields that only a policy engine would apply.
+
+        Such a database gets a plain ``SqlDriver`` and no engine (see
+        :func:`pgwarden_mcp.server.get_sql_driver`), so any of these fields
+        would be silently ignored rather than enforced - a restriction that
+        looks written down but never runs.
+        """
+        if self.access_mode != AccessMode.UNRESTRICTED:
+            return self
+        offending = [name for name in _POLICED_ONLY_FIELDS if name in self.model_fields_set]
+        if not offending:
+            return self
+        raise ValueError(_unrestricted_carries_policy_rules_message(offending))
 
     @model_validator(mode="after")
     def _check_row_limits(self) -> DatabasePolicy:
