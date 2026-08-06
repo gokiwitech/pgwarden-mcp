@@ -87,6 +87,16 @@ class _RegistryEntry:
     last_failure_message: str | None = None
 
 
+@dataclass
+class ReloadResult:
+    """What changed when a policy config was hot-reloaded."""
+
+    added: list[str]
+    updated: list[str]  # same DSN, new policy
+    reconnected: list[str]  # DSN changed, pool rebuilt
+    removed: list[str]
+
+
 class ConnectionRegistry:
     """Maps database aliases to their connection pool and policy engine."""
 
@@ -113,17 +123,21 @@ class ConnectionRegistry:
 
         if config is not None:
             for alias, policy in config.databases.items():
-                self._entries[alias] = _RegistryEntry(
-                    alias=alias,
-                    policy=policy,
-                    engine=PolicyEngine(policy, alias=alias),
-                    # DbConnPool only records the URL here; it connects on first
-                    # use. connection_dsn() is the supported unwrap of the
-                    # SecretStr the policy holds - the plaintext goes to the
-                    # driver and nowhere else.
-                    pool=DbConnPool(policy.connection_dsn()),
-                    lock=asyncio.Lock(),
-                )
+                self._entries[alias] = self._build_entry(alias, policy)
+
+    def _build_entry(self, alias: str, policy: DatabasePolicy) -> _RegistryEntry:
+        """Build a fresh registry entry for `alias`, with a not-yet-connected pool."""
+        return _RegistryEntry(
+            alias=alias,
+            policy=policy,
+            engine=PolicyEngine(policy, alias=alias),
+            # DbConnPool only records the URL here; it connects on first
+            # use. connection_dsn() is the supported unwrap of the
+            # SecretStr the policy holds - the plaintext goes to the
+            # driver and nowhere else.
+            pool=DbConnPool(policy.connection_dsn()),
+            lock=asyncio.Lock(),
+        )
 
     # ------------------------------------------------------------------
     # Introspection
@@ -240,6 +254,59 @@ class ConnectionRegistry:
             return
 
         await asyncio.gather(*(self._connect_quietly(entry) for entry in self._entries.values()))
+
+    # ------------------------------------------------------------------
+    # Reload
+    # ------------------------------------------------------------------
+
+    async def reload(self, config: PolicyConfig) -> ReloadResult:
+        """Apply a newly loaded policy config, reusing pools whose DSN is unchanged.
+
+        Mutating an existing entry's `policy`/`engine` races a concurrent `get()`,
+        but the assignment is atomic: a caller gets cleanly either the old or the
+        new engine, never a torn one. Because `get()` returns a snapshot, a query
+        already executing finishes under the policy it started with - reload only
+        takes effect on the next tool call, which is the correct semantic for a
+        guardrail.
+
+        Raises:
+            RegistryClosedError: If the registry has been closed.
+        """
+        self._raise_if_closed()
+        old = self._entries
+        new_entries: dict[str, _RegistryEntry] = {}
+        retired: list[_RegistryEntry] = []
+        added: list[str] = []
+        updated: list[str] = []
+        reconnected: list[str] = []
+
+        for alias, policy in config.databases.items():
+            existing = old.get(alias)
+            if existing is None:
+                new_entries[alias] = self._build_entry(alias, policy)
+                added.append(alias)
+            elif existing.policy.connection_dsn() != policy.connection_dsn():
+                retired.append(existing)
+                new_entries[alias] = self._build_entry(alias, policy)
+                reconnected.append(alias)
+            else:
+                existing.policy = policy
+                existing.engine = PolicyEngine(policy, alias=alias)
+                new_entries[alias] = existing
+                updated.append(alias)
+
+        removed = sorted(set(old) - set(config.databases))
+        retired.extend(old[alias] for alias in removed)
+
+        self._config = config
+        self._entries = new_entries
+        self._enforce_policy = True
+
+        # After the swap: no new caller can reach a retired pool.
+        for entry in retired:
+            await self._close_entry(entry)
+
+        return ReloadResult(added=added, updated=updated, reconnected=reconnected, removed=removed)
 
     async def close(self) -> None:
         """Close every pool and refuse every later use. Idempotent, never raises.

@@ -4,7 +4,6 @@ import asyncio
 import logging
 import signal
 import sys
-from enum import Enum
 from typing import Any
 from typing import List
 from typing import Literal
@@ -30,6 +29,7 @@ from .index.presentation import TextPresentation
 from .policy import WILDCARD
 from .policy import build_default_policy_config
 from .policy import load_policy_config
+from .policy.models import AccessMode
 from .policy.registry import ConnectionRegistry
 from .sql import SafeSqlDriver
 from .sql import SqlDriver
@@ -54,13 +54,6 @@ DATABASE_PARAM_DESCRIPTION = (
 logger = logging.getLogger(__name__)
 
 
-class AccessMode(str, Enum):
-    """SQL access modes for the server."""
-
-    UNRESTRICTED = "unrestricted"  # Unrestricted access
-    RESTRICTED = "restricted"  # Read-only with safety features
-
-
 # Global variables
 current_access_mode = AccessMode.UNRESTRICTED
 shutdown_in_progress = False
@@ -70,9 +63,57 @@ shutdown_in_progress = False
 # known; until then every tool reports that nothing is configured.
 registry = ConnectionRegistry()
 
+# Path to the policy config file, if one was supplied. None disables hot
+# reload entirely - SIGHUP is not even registered in that case.
+config_path: str | None = None
+
+_reload_lock = asyncio.Lock()
+
+
+def effective_access_mode(per_database: AccessMode | None, server_default: AccessMode) -> AccessMode:
+    """The CLI flag is a floor, never a ceiling."""
+    if server_default == AccessMode.RESTRICTED:
+        return AccessMode.RESTRICTED
+    return per_database or server_default
+
+
+async def reload_policy() -> None:
+    """Reload the policy config file in place, in response to SIGHUP.
+
+    Validation completes entirely before anything is swapped: load_policy_config
+    already raises PolicyConfigError on a missing file, malformed YAML, an
+    unset ${VAR}, or any model violation, so a broken edit leaves the running
+    policy untouched - reload fails closed.
+    """
+    if config_path is None:
+        return
+    async with _reload_lock:
+        try:
+            new_config = await asyncio.to_thread(load_policy_config, config_path)
+        except Exception as e:
+            logger.error("Policy config reload FAILED, previous policy still in effect: %s", e)
+            return
+
+        result = await registry.reload(new_config)
+        await registry.connect_all()
+        logger.info(
+            "Reloaded %s - added: %s, updated: %s, reconnected: %s, removed: %s",
+            config_path,
+            result.added or "-",
+            result.updated or "-",
+            result.reconnected or "-",
+            result.removed or "-",
+        )
+
 
 async def get_sql_driver(database: str | None = None) -> Union[SqlDriver, SafeSqlDriver]:
     """Get the SQL driver for one database, honoring the access mode and its policy.
+
+    The CLI ``--access-mode`` flag is a floor: a database's own ``access_mode``
+    can only tighten it, never loosen it. An explicitly ``unrestricted``
+    database is unpoliced by construction - the model validator on
+    ``DatabasePolicy`` guarantees it carries no rules that a bypassed engine
+    could silently fail to apply.
 
     Args:
         database: Alias of the configured database. May be omitted when the
@@ -83,25 +124,28 @@ async def get_sql_driver(database: str | None = None) -> Union[SqlDriver, SafeSq
             missing.
         ValueError: If the database cannot be reached.
     """
-    pool, database_policy_engine = await registry.get(database)
+    alias = registry.resolve_alias(database)
+    pool, database_policy_engine = await registry.get(alias)
+    database_policy = database_policy_engine.policy
     base_driver = SqlDriver(conn=pool)
 
     # Without a policy file the configuration is the permissive fallback, and
-    # the pre-policy behavior must be preserved byte-for-byte: no engine.
-    policy_engine = database_policy_engine if registry.enforce_policy else None
+    # the pre-policy behavior must be preserved byte-for-byte: no engine. An
+    # explicitly unrestricted database opts out of its own policy the same way.
+    policed = registry.enforce_policy and database_policy.access_mode != AccessMode.UNRESTRICTED
+    policy_engine = database_policy_engine if policed else None
 
-    if current_access_mode == AccessMode.RESTRICTED:
-        logger.debug("Using SafeSqlDriver with restrictions (RESTRICTED mode)")
+    effective = effective_access_mode(database_policy.access_mode, current_access_mode)
+
+    if effective == AccessMode.RESTRICTED:
         return SafeSqlDriver(sql_driver=base_driver, timeout=30, policy_engine=policy_engine)  # 30 second timeout
 
     if policy_engine is not None:
         # A policy can only be enforced by parsing the SQL, which is what
         # SafeSqlDriver does. An operator who supplied a policy file opted into
         # that, so honor it even in UNRESTRICTED mode.
-        logger.debug("Using SafeSqlDriver to enforce the configured policy (UNRESTRICTED mode)")
         return SafeSqlDriver(sql_driver=base_driver, timeout=30, policy_engine=policy_engine)
 
-    logger.debug("Using unrestricted SqlDriver (UNRESTRICTED mode)")
     return base_driver
 
 
@@ -116,7 +160,8 @@ def format_error_response(error: str) -> ResponseType:
 
 
 @mcp.tool(
-    description="List the databases this server is configured to query, along with the tables each policy allows. "
+    description="List the databases this server is configured to query, along with the tables each policy allows "
+    "and the effective access mode and policy enforcement state for each. "
     "Every alias returned here can be passed as the 'database' parameter of the other tools. "
     "Reads the server's policy configuration only - it does not connect to any database and never returns credentials.",
     annotations=ToolAnnotations(
@@ -150,6 +195,8 @@ async def list_databases() -> ResponseType:
                     "system_catalog_access": database_policy.system_catalog_access,
                     "default_row_limit": database_policy.default_row_limit,
                     "max_row_limit": database_policy.max_row_limit,
+                    "access_mode": effective_access_mode(database_policy.access_mode, current_access_mode).value,
+                    "policy_enforced": registry.enforce_policy and database_policy.access_mode != AccessMode.UNRESTRICTED,
                 }
             )
 
@@ -734,6 +781,7 @@ async def main():
 
     # Load the policy configuration, if one was supplied.
     global registry
+    global config_path
 
     config_path = args.config or get_env_with_legacy_fallback("PGWARDEN_CONFIG")
 
@@ -773,6 +821,8 @@ async def main():
         signals = (signal.SIGTERM, signal.SIGINT)
         for s in signals:
             loop.add_signal_handler(s, lambda s=s: asyncio.create_task(shutdown(s)))
+        if config_path is not None:
+            loop.add_signal_handler(signal.SIGHUP, lambda: asyncio.create_task(reload_policy()))
     except NotImplementedError:
         # Windows doesn't support signals properly
         logger.warning("Signal handling not supported on Windows")
