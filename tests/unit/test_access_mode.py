@@ -26,22 +26,28 @@ def mock_db_connection():
     return conn
 
 
-def registry_for(pool, engine=None, database_policy=None):
-    """A ConnectionRegistry stand-in that always hands out `pool`, `engine` and `database_policy`.
+def registry_for(pool, engine=None, database_policy=None, enforce_policy=False):
+    """A ConnectionRegistry stand-in that always hands out `pool` and `engine` from `get()`.
 
     `database_policy` defaults to a real `DatabasePolicy` with `access_mode=None` (the
     permissive fallback shape) rather than a bare `MagicMock`: `get_sql_driver` reads
     `.access_mode` off it through `!=`/`or` comparisons against the real `AccessMode` enum,
     and a loose `MagicMock()` would satisfy those comparisons without actually exercising
-    the per-database logic - which is exactly how the parametrized test below used to pass
-    "by accident" before `registry.policy` was wired up at all.
+    the per-database logic.
+
+    `engine` defaults to a real `PolicyEngine` built from that policy - the real
+    `ConnectionRegistry._build_entry` always builds one, whether or not a policy file was
+    supplied; `get_sql_driver` reads the policy straight off it (`engine.policy`), so a
+    `None` engine here would not match what the real registry ever returns.
+    `enforce_policy`, not the engine's presence, is what decides whether it gets policed.
     """
     if database_policy is None:
         database_policy = DatabasePolicy(connection_url=SecretStr(CONNECTION_URL))
+    if engine is None:
+        engine = PolicyEngine(database_policy)
     registry = MagicMock(spec=ConnectionRegistry)
     registry.get = AsyncMock(return_value=(pool, engine))
-    registry.enforce_policy = engine is not None
-    registry.policy = MagicMock(return_value=database_policy)
+    registry.enforce_policy = enforce_policy
     return registry
 
 
@@ -153,11 +159,14 @@ async def test_get_sql_driver_behavior_matrix(
     against a real object identity.
     """
     database_policy = DatabasePolicy(connection_url=SecretStr(CONNECTION_URL), access_mode=db_access_mode)
-    engine = PolicyEngine(database_policy) if has_policy_file else None
+    engine = PolicyEngine(database_policy)
 
     with (
         patch("pgwarden_mcp.server.current_access_mode", server_default),
-        patch("pgwarden_mcp.server.registry", registry_for(mock_db_connection, engine=engine, database_policy=database_policy)),
+        patch(
+            "pgwarden_mcp.server.registry",
+            registry_for(mock_db_connection, engine=engine, database_policy=database_policy, enforce_policy=has_policy_file),
+        ),
     ):
         driver = await get_sql_driver()
 
@@ -171,6 +180,40 @@ async def test_get_sql_driver_behavior_matrix(
         # A plain SqlDriver never carries a policy engine at all - there is nothing to assert
         # beyond the type, which is what "n/a" in the matrix means.
         assert not hasattr(driver, "policy_engine")
+
+
+@pytest.mark.asyncio
+async def test_get_sql_driver_reads_the_policy_off_the_returned_engine_not_a_second_lookup(mock_db_connection):
+    """Regression test for a torn read: `get_sql_driver` must derive `database_policy`
+    from `database_policy_engine.policy`, not from an independent `registry.policy(alias)`
+    call. Two separate lookups into `ConnectionRegistry._entries` can straddle a
+    `SIGHUP` reload that changes a database's DSN - `registry.get()` can return an
+    engine captured before the reload's entry swap while a fresh `registry.policy()`
+    call right after would already see the entry the swap put in its place, pairing
+    the old engine with the new policy's access_mode.
+
+    `registry.policy` here is rigged to return a policy that disagrees with the one
+    actually bound to `engine`, standing in for exactly that stale/fresh mismatch. If
+    `get_sql_driver` ever reads it, this test must catch it.
+    """
+    database_policy = DatabasePolicy(connection_url=SecretStr(CONNECTION_URL), access_mode=AccessMode.RESTRICTED)
+    engine = PolicyEngine(database_policy)
+    mismatched_policy = DatabasePolicy(connection_url=SecretStr(CONNECTION_URL), access_mode=AccessMode.UNRESTRICTED)
+
+    registry = MagicMock(spec=ConnectionRegistry)
+    registry.get = AsyncMock(return_value=(mock_db_connection, engine))
+    registry.enforce_policy = True
+    registry.policy = MagicMock(return_value=mismatched_policy)
+
+    with (
+        patch("pgwarden_mcp.server.current_access_mode", AccessMode.UNRESTRICTED),
+        patch("pgwarden_mcp.server.registry", registry),
+    ):
+        driver = await get_sql_driver()
+
+    registry.policy.assert_not_called()
+    assert isinstance(driver, SafeSqlDriver)
+    assert driver.policy_engine is engine
 
 
 @pytest.mark.asyncio

@@ -4,9 +4,8 @@
 in `tests/unit/test_connection_registry.py`; that is deliberately not repeated
 here. This file is about `reload_policy`'s own orchestration: it must load and
 validate the new config before touching anything (fail closed), serialize
-concurrent callers on `_reload_lock`, warn when a reload silently changes what
-`execute_sql`'s `readOnlyHint` annotation promised at startup, and call
-`registry.reload` then `registry.connect_all` in that order.
+concurrent callers on `_reload_lock`, and call `registry.reload` then
+`registry.connect_all` in that order.
 """
 
 from __future__ import annotations
@@ -22,7 +21,6 @@ import pytest
 from pydantic import SecretStr
 
 from pgwarden_mcp.policy.exceptions import PolicyConfigError
-from pgwarden_mcp.policy.models import AccessMode
 from pgwarden_mcp.policy.models import DatabasePolicy
 from pgwarden_mcp.policy.models import PolicyConfig
 from pgwarden_mcp.policy.registry import ConnectionRegistry
@@ -38,8 +36,8 @@ def _config(**databases: DatabasePolicy) -> PolicyConfig:
     return PolicyConfig(databases=databases)
 
 
-def _database_policy(*, access_mode: AccessMode | None = None) -> DatabasePolicy:
-    return DatabasePolicy(connection_url=SecretStr(CONNECTION_URL), access_mode=access_mode)
+def _database_policy() -> DatabasePolicy:
+    return DatabasePolicy(connection_url=SecretStr(CONNECTION_URL))
 
 
 def _mock_registry() -> MagicMock:
@@ -228,72 +226,3 @@ async def test_concurrent_reload_policy_calls_serialize(caplog):
     assert max_active == 1
     assert calls == 3
     assert registry.reload.await_count == 3
-
-
-# --- stale-annotation warning -------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_reload_warns_when_a_database_newly_becomes_effectively_unrestricted(caplog):
-    # current_access_mode is UNRESTRICTED so that each database's own
-    # access_mode is honored rather than floored to RESTRICTED -
-    # effective_access_mode only forces RESTRICTED when the *server default*
-    # is RESTRICTED, regardless of what a database asks for.
-    startup_config = _config(
-        restricted_db=_database_policy(access_mode=AccessMode.RESTRICTED),
-    )
-    new_config = _config(
-        restricted_db=_database_policy(access_mode=AccessMode.RESTRICTED),
-        new_db=_database_policy(access_mode=AccessMode.UNRESTRICTED),
-    )
-    registry = _mock_registry()
-
-    with (
-        patch("pgwarden_mcp.server.config_path", "/etc/pgwarden/policy.yaml"),
-        patch("pgwarden_mcp.server.registry", registry),
-        patch("pgwarden_mcp.server._startup_policy_config", startup_config),
-        patch("pgwarden_mcp.server.current_access_mode", AccessMode.UNRESTRICTED),
-        patch("pgwarden_mcp.server.load_policy_config", return_value=new_config),
-        caplog.at_level(logging.WARNING, logger=LOGGER_NAME),
-    ):
-        await reload_policy()
-
-    warning_records = [r for r in caplog.records if r.levelno == logging.WARNING]
-    assert len(warning_records) == 1
-    message = warning_records[0].message
-    assert "new_db" in message
-    assert "readOnlyHint" in message
-    assert "restart" in message
-
-
-@pytest.mark.asyncio
-async def test_reload_is_silent_when_the_unrestricted_set_does_not_grow(caplog):
-    """No new effectively-unrestricted alias -> no stale-annotation warning.
-
-    Covers both the identical-set case and the shrinking case (an alias that
-    was unrestricted at startup is no longer present) - neither should warn,
-    since the warning is only about newly *gaining* unrestricted access.
-    """
-    startup_config = _config(
-        open_db=_database_policy(access_mode=AccessMode.UNRESTRICTED),
-        restricted_db=_database_policy(access_mode=AccessMode.RESTRICTED),
-    )
-    new_config = _config(
-        # 'open_db' kept its unrestricted mode (not new), 'restricted_db' is
-        # gone entirely (a shrink, not a growth).
-        open_db=_database_policy(access_mode=AccessMode.UNRESTRICTED),
-    )
-    registry = _mock_registry()
-
-    with (
-        patch("pgwarden_mcp.server.config_path", "/etc/pgwarden/policy.yaml"),
-        patch("pgwarden_mcp.server.registry", registry),
-        patch("pgwarden_mcp.server._startup_policy_config", startup_config),
-        patch("pgwarden_mcp.server.current_access_mode", AccessMode.UNRESTRICTED),
-        patch("pgwarden_mcp.server.load_policy_config", return_value=new_config),
-        caplog.at_level(logging.WARNING, logger=LOGGER_NAME),
-    ):
-        await reload_policy()
-
-    warning_records = [r for r in caplog.records if r.levelno == logging.WARNING]
-    assert warning_records == []

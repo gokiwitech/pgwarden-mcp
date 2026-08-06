@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import pglast
 import pytest
+from pydantic import SecretStr
 
 from pgwarden_mcp.policy import DatabasePolicy
 from pgwarden_mcp.policy import PolicyEngine
@@ -346,10 +347,21 @@ def mock_db_connection():
 
 
 def registry_for(pool, engine=None):
-    """A ConnectionRegistry stand-in that always hands out `pool` and `engine`."""
+    """A ConnectionRegistry stand-in that always hands out `pool` and `engine`.
+
+    `enforce_policy` mirrors whether a real engine was supplied by the caller: the
+    tests below use that to distinguish "policy file loaded" from "no policy file".
+    If none was supplied, a real (unused) `PolicyEngine` stands in for it - the real
+    `ConnectionRegistry` always builds one, and `get_sql_driver` reads the policy
+    straight off it (`engine.policy`), so `None` here would not match what the real
+    registry ever returns.
+    """
+    enforce_policy = engine is not None
+    if engine is None:
+        engine = PolicyEngine(DatabasePolicy(connection_url=SecretStr("postgresql://user@localhost/db")))
     registry = MagicMock(spec=ConnectionRegistry)
     registry.get = AsyncMock(return_value=(pool, engine))
-    registry.enforce_policy = engine is not None
+    registry.enforce_policy = enforce_policy
     return registry
 
 

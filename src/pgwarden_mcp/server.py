@@ -27,7 +27,6 @@ from .index.index_opt_base import MAX_NUM_INDEX_TUNING_QUERIES
 from .index.llm_opt import LLMOptimizerTool
 from .index.presentation import TextPresentation
 from .policy import WILDCARD
-from .policy import PolicyConfig
 from .policy import build_default_policy_config
 from .policy import load_policy_config
 from .policy.models import AccessMode
@@ -68,12 +67,6 @@ registry = ConnectionRegistry()
 # reload entirely - SIGHUP is not even registered in that case.
 config_path: str | None = None
 
-# Snapshot of the policy config the server started with. Deliberately never
-# updated after startup - see reload_policy's stale-annotation warning, which
-# compares every reload against what the server originally advertised, not
-# against the most recent reload.
-_startup_policy_config: PolicyConfig | None = None
-
 _reload_lock = asyncio.Lock()
 
 
@@ -82,17 +75,6 @@ def effective_access_mode(per_database: AccessMode | None, server_default: Acces
     if server_default == AccessMode.RESTRICTED:
         return AccessMode.RESTRICTED
     return per_database or server_default
-
-
-def _effective_unrestricted_aliases(config: PolicyConfig | None) -> set[str]:
-    """Aliases whose effective access mode is UNRESTRICTED under the current CLI flag."""
-    if config is None:
-        return set()
-    return {
-        alias
-        for alias, policy in config.databases.items()
-        if effective_access_mode(policy.access_mode, current_access_mode) == AccessMode.UNRESTRICTED
-    }
 
 
 async def reload_policy() -> None:
@@ -111,15 +93,6 @@ async def reload_policy() -> None:
         except Exception as e:
             logger.error("Policy config reload FAILED, previous policy still in effect: %s", e)
             return
-
-        newly_unrestricted = _effective_unrestricted_aliases(new_config) - _effective_unrestricted_aliases(_startup_policy_config)
-        if newly_unrestricted:
-            logger.warning(
-                "Policy reload gave database(s) %s an effective access_mode of unrestricted. The execute_sql "
-                "tool's readOnlyHint annotation was fixed when the server started and will not reflect this until "
-                "the server is restarted - clients that gate on that annotation are misled in the meantime.",
-                ", ".join(sorted(newly_unrestricted)),
-            )
 
         result = await registry.reload(new_config)
         await registry.connect_all()
@@ -153,7 +126,7 @@ async def get_sql_driver(database: str | None = None) -> Union[SqlDriver, SafeSq
     """
     alias = registry.resolve_alias(database)
     pool, database_policy_engine = await registry.get(alias)
-    database_policy = registry.policy(alias)
+    database_policy = database_policy_engine.policy
     base_driver = SqlDriver(conn=pool)
 
     # Without a policy file the configuration is the permissive fallback, and
@@ -809,7 +782,6 @@ async def main():
     # Load the policy configuration, if one was supplied.
     global registry
     global config_path
-    global _startup_policy_config
 
     config_path = args.config or get_env_with_legacy_fallback("PGWARDEN_CONFIG")
 
@@ -817,7 +789,6 @@ async def main():
         # Any failure here is fatal on purpose: starting without the policy the
         # operator asked for would silently expose more than they intended.
         policy_config = load_policy_config(config_path)
-        _startup_policy_config = policy_config
         registry = ConnectionRegistry(policy_config, enforce_policy=True)
         logger.info(
             "Policy enforcement enabled from %s for database(s): %s",
