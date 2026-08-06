@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 import pytest_asyncio
 
-import postgres_mcp.server as server
+import pgwarden_mcp.server as server
 
 
 class MockCell:

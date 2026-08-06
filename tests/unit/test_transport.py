@@ -9,21 +9,21 @@ import pytest
 @pytest.mark.parametrize("transport", ["stdio", "sse", "streamable-http"])
 async def test_transport_argument_parsing(transport):
     """Test that all transport options are parsed correctly."""
-    from postgres_mcp.server import main
+    from pgwarden_mcp.server import main
 
     original_argv = sys.argv
     try:
         sys.argv = [
-            "postgres_mcp",
+            "pgwarden_mcp",
             "postgresql://user:password@localhost/db",
             f"--transport={transport}",
         ]
 
         with (
-            patch("postgres_mcp.server.db_connection.pool_connect", AsyncMock()),
-            patch("postgres_mcp.server.mcp.run_stdio_async", AsyncMock()) as mock_stdio,
-            patch("postgres_mcp.server.mcp.run_sse_async", AsyncMock()) as mock_sse,
-            patch("postgres_mcp.server.mcp.run_streamable_http_async", AsyncMock()) as mock_http,
+            patch("pgwarden_mcp.server.ConnectionRegistry.connect_all", AsyncMock()),
+            patch("pgwarden_mcp.server.mcp.run_stdio_async", AsyncMock()) as mock_stdio,
+            patch("pgwarden_mcp.server.mcp.run_sse_async", AsyncMock()) as mock_sse,
+            patch("pgwarden_mcp.server.mcp.run_streamable_http_async", AsyncMock()) as mock_http,
         ):
             await main()
 
@@ -47,13 +47,13 @@ async def test_transport_argument_parsing(transport):
 @pytest.mark.asyncio
 async def test_streamable_http_host_port_arguments():
     """Test that streamable-http host and port arguments are applied correctly."""
-    from postgres_mcp.server import main
-    from postgres_mcp.server import mcp
+    from pgwarden_mcp.server import main
+    from pgwarden_mcp.server import mcp
 
     original_argv = sys.argv
     try:
         sys.argv = [
-            "postgres_mcp",
+            "pgwarden_mcp",
             "postgresql://user:password@localhost/db",
             "--transport=streamable-http",
             "--streamable-http-host=0.0.0.0",
@@ -61,8 +61,8 @@ async def test_streamable_http_host_port_arguments():
         ]
 
         with (
-            patch("postgres_mcp.server.db_connection.pool_connect", AsyncMock()),
-            patch("postgres_mcp.server.mcp.run_streamable_http_async", AsyncMock()),
+            patch("pgwarden_mcp.server.ConnectionRegistry.connect_all", AsyncMock()),
+            patch("pgwarden_mcp.server.mcp.run_streamable_http_async", AsyncMock()),
         ):
             await main()
 
@@ -76,13 +76,13 @@ async def test_streamable_http_host_port_arguments():
 @pytest.mark.asyncio
 async def test_sse_host_port_arguments():
     """Test that SSE host and port arguments are applied correctly."""
-    from postgres_mcp.server import main
-    from postgres_mcp.server import mcp
+    from pgwarden_mcp.server import main
+    from pgwarden_mcp.server import mcp
 
     original_argv = sys.argv
     try:
         sys.argv = [
-            "postgres_mcp",
+            "pgwarden_mcp",
             "postgresql://user:password@localhost/db",
             "--transport=sse",
             "--sse-host=0.0.0.0",
@@ -90,8 +90,8 @@ async def test_sse_host_port_arguments():
         ]
 
         with (
-            patch("postgres_mcp.server.db_connection.pool_connect", AsyncMock()),
-            patch("postgres_mcp.server.mcp.run_sse_async", AsyncMock()),
+            patch("pgwarden_mcp.server.ConnectionRegistry.connect_all", AsyncMock()),
+            patch("pgwarden_mcp.server.mcp.run_sse_async", AsyncMock()),
         ):
             await main()
 
@@ -105,20 +105,20 @@ async def test_sse_host_port_arguments():
 @pytest.mark.asyncio
 async def test_default_transport_is_stdio():
     """Test that the default transport is stdio when not specified."""
-    from postgres_mcp.server import main
+    from pgwarden_mcp.server import main
 
     original_argv = sys.argv
     try:
         sys.argv = [
-            "postgres_mcp",
+            "pgwarden_mcp",
             "postgresql://user:password@localhost/db",
         ]
 
         with (
-            patch("postgres_mcp.server.db_connection.pool_connect", AsyncMock()),
-            patch("postgres_mcp.server.mcp.run_stdio_async", AsyncMock()) as mock_stdio,
-            patch("postgres_mcp.server.mcp.run_sse_async", AsyncMock()) as mock_sse,
-            patch("postgres_mcp.server.mcp.run_streamable_http_async", AsyncMock()) as mock_http,
+            patch("pgwarden_mcp.server.ConnectionRegistry.connect_all", AsyncMock()),
+            patch("pgwarden_mcp.server.mcp.run_stdio_async", AsyncMock()) as mock_stdio,
+            patch("pgwarden_mcp.server.mcp.run_sse_async", AsyncMock()) as mock_sse,
+            patch("pgwarden_mcp.server.mcp.run_streamable_http_async", AsyncMock()) as mock_http,
         ):
             await main()
 

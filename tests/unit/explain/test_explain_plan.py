@@ -5,9 +5,9 @@ from unittest.mock import MagicMock
 import pytest
 import pytest_asyncio
 
-from postgres_mcp.artifacts import ErrorResult
-from postgres_mcp.artifacts import ExplainPlanArtifact
-from postgres_mcp.explain import ExplainPlanTool
+from pgwarden_mcp.artifacts import ErrorResult
+from pgwarden_mcp.artifacts import ExplainPlanArtifact
+from pgwarden_mcp.explain import ExplainPlanTool
 
 
 class MockCell:
@@ -107,7 +107,7 @@ async def test_explain_with_bind_variables(mock_sql_driver):
     }
 
     # Set up the mock to return different responses for different queries
-    def side_effect(query):
+    def side_effect(query, **kwargs):
         if query == "SHOW server_version":
             return version_response
         else:
@@ -159,10 +159,10 @@ async def test_explain_with_bind_variables_pg15(mock_sql_driver, monkeypatch):
             return "SELECT * FROM users WHERE id = 42"  # Replaced query
 
     # The correct import path for monkeypatching
-    monkeypatch.setattr("postgres_mcp.explain.explain_plan.SqlBindParams", MockSqlBindParams)
+    monkeypatch.setattr("pgwarden_mcp.explain.explain_plan.SqlBindParams", MockSqlBindParams)
 
     # Set up the mock to return different responses for different queries
-    def side_effect(query):
+    def side_effect(query, **kwargs):
         if query == "SHOW server_version":
             return version_response
         elif "EXPLAIN" in query and "id = 42" in query:
@@ -229,10 +229,10 @@ async def test_explain_analyze_with_bind_variables(mock_sql_driver, monkeypatch)
             return "SELECT * FROM users WHERE id = 42"  # Replaced query
 
     # The correct import path for monkeypatching
-    monkeypatch.setattr("postgres_mcp.explain.explain_plan.SqlBindParams", MockSqlBindParams)
+    monkeypatch.setattr("pgwarden_mcp.explain.explain_plan.SqlBindParams", MockSqlBindParams)
 
     # Set up the mock to return mock plan for the modified query
-    def side_effect(query):
+    def side_effect(query, **kwargs):
         if "EXPLAIN" in query and "id = 42" in query:
             return [MockCell({"QUERY PLAN": [plan_data]})]
         return None
@@ -374,10 +374,10 @@ async def test_explain_with_like_and_bind_variables_pg16(mock_sql_driver, monkey
             return "SELECT * FROM users WHERE name LIKE '%John%'"  # Replaced query
 
     # The correct import path for monkeypatching
-    monkeypatch.setattr("postgres_mcp.explain.explain_plan.SqlBindParams", MockSqlBindParams)
+    monkeypatch.setattr("pgwarden_mcp.explain.explain_plan.SqlBindParams", MockSqlBindParams)
 
     # Set up the mock to return different responses for different queries
-    def side_effect(query):
+    def side_effect(query, **kwargs):
         if query == "SHOW server_version":
             return version_response
         elif "EXPLAIN" in query and "LIKE '%John%'" in query:
@@ -431,7 +431,7 @@ async def test_explain_with_functional_hypothetical_indexes(mock_sql_driver):
     }
 
     # Mock the hypopg_reset and hypopg_create_index calls
-    def side_effect(query):
+    def side_effect(query, **kwargs):
         if "hypopg_" in query or "EXPLAIN" in query:
             return [MockCell({"QUERY PLAN": [plan_data]})]
         return None

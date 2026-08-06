@@ -1,6 +1,6 @@
-# PostgreSQL MCP Tests
+# pgwarden-mcp Tests
 
-This directory contains tests for the PostgreSQL MCP package.
+This directory contains tests for the pgwarden-mcp package.
 
 ## Running Tests
 

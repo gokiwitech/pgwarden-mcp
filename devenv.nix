@@ -62,7 +62,7 @@ in
 
   enterShell = ''
     hello
-    echo "Crystal DBA Agent Development Environment"
+    echo "pgwarden-mcp Development Environment"
   '';
 
   # https://devenv.sh/tasks/

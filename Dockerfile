@@ -1,5 +1,9 @@
-# First, build the application in the `/app` directory.
-# See `Dockerfile` for details.
+# Build the application into a virtualenv at /app/.venv, then copy just that
+# into a clean runtime image.
+#
+# NOTE: `.dockerignore` is load-bearing here. `ADD . /app` below runs *after*
+# `uv sync` has created /app/.venv, so without `.venv/` being ignored a
+# host-built virtualenv is copied straight over the one built for this image.
 FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim AS builder
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
 
@@ -35,18 +39,34 @@ ENV PATH="/app/.venv/bin:$PATH"
 
 ARG TARGETPLATFORM
 ARG BUILDPLATFORM
-LABEL org.opencontainers.image.description="Postgres MCP Agent - Multi-architecture container (${TARGETPLATFORM})"
-LABEL org.opencontainers.image.source="https://github.com/crystaldba/postgres-mcp"
-LABEL org.opencontainers.image.licenses="Apache-2.0"
-LABEL org.opencontainers.image.vendor="Crystal DBA"
-LABEL org.opencontainers.image.url="https://www.crystaldba.ai"
+# These labels describe the image *this* repository publishes, so they name the
+# fork. Upstream attribution lives in LICENSE and README.md, and is repeated in
+# the org.opencontainers.image.base.name-style label below.
+#
+# The source/url labels name the GitHub repository (gokiwitech/pgwarden-mcp-kiwi);
+# the Docker Hub repository published by
+# .github/workflows/docker-build-dockerhub.yml is a separate name.
+LABEL org.opencontainers.image.title="pgwarden-mcp"
+LABEL org.opencontainers.image.description="pgwarden-mcp - policy-guarded Postgres MCP server - Multi-architecture container (${TARGETPLATFORM})"
+LABEL org.opencontainers.image.source="https://github.com/gokiwitech/pgwarden-mcp-kiwi"
+LABEL org.opencontainers.image.licenses="MIT"
+LABEL org.opencontainers.image.vendor="Kiwi"
+LABEL org.opencontainers.image.url="https://github.com/gokiwitech/pgwarden-mcp-kiwi"
+# Upstream project this is a hard fork of (MIT).
+LABEL org.opencontainers.image.documentation="https://github.com/crystaldba/postgres-mcp"
 
-# Install runtime system dependencies
-RUN apt-get update && apt-get install -y \
-  libpq-dev \
+# Install runtime system dependencies.
+#
+# iputils-ping is required: docker-entrypoint.sh pings host.docker.internal and
+# 172.17.0.1 to work out how to reach a database on the host.
+#
+# dnsutils and net-tools were inherited from upstream and are unused. This image
+# is a policy boundary in front of production data, so interactive network
+# tooling is dropped rather than shipped for convenience. Add it to a debug
+# image if you need it, not to the one holding a database credential.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+  libpq5 \
   iputils-ping \
-  dnsutils \
-  net-tools \
   && rm -rf /var/lib/apt/lists/*
 
 COPY docker-entrypoint.sh /app/
@@ -57,9 +77,20 @@ USER app
 # Expose the SSE port
 EXPOSE 8000
 
-# Run the postgres-mcp server
-# Users can pass a database URI or individual connection arguments:
-#   docker run -it --rm postgres-mcp postgres://user:pass@host:port/dbname
-#   docker run -it --rm postgres-mcp -h myhost -p 5432 -U myuser -d mydb
-ENTRYPOINT ["/app/docker-entrypoint.sh", "postgres-mcp"]
+# Run the pgwarden-mcp server.
+#
+# Without --config the guardrails are inactive and the server behaves like
+# upstream: a single unrestricted database.
+#   docker run -it --rm pgwarden-mcp postgres://user:pass@host:port/dbname
+#
+# With a policy, mount it read-only and point --config at it. The policy file is
+# deliberately never baked into the image (see .dockerignore) - it names real
+# hosts and can carry a mask salt. Keep credentials in the environment and
+# reference them from the policy as ${VAR}:
+#   docker run -it --rm \
+#     -v /etc/pgwarden/policy.yaml:/etc/pgwarden/policy.yaml:ro \
+#     -e PGWARDEN_MASK_SALT \
+#     -e ANALYTICS_DB_URL \
+#     pgwarden-mcp --config /etc/pgwarden/policy.yaml
+ENTRYPOINT ["/app/docker-entrypoint.sh", "pgwarden-mcp"]
 CMD []

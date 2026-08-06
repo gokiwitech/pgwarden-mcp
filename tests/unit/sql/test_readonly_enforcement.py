@@ -4,10 +4,19 @@ from unittest.mock import patch
 
 import pytest
 
-from postgres_mcp.server import AccessMode
-from postgres_mcp.server import get_sql_driver
-from postgres_mcp.sql import SafeSqlDriver
-from postgres_mcp.sql import SqlDriver
+from pgwarden_mcp.policy.registry import ConnectionRegistry
+from pgwarden_mcp.server import AccessMode
+from pgwarden_mcp.server import get_sql_driver
+from pgwarden_mcp.sql import SafeSqlDriver
+from pgwarden_mcp.sql import SqlDriver
+
+
+def registry_for(pool, engine=None):
+    """A ConnectionRegistry stand-in that always hands out `pool` and `engine`."""
+    registry = MagicMock(spec=ConnectionRegistry)
+    registry.get = AsyncMock(return_value=(pool, engine))
+    registry.enforce_policy = engine is not None
+    return registry
 
 
 @pytest.mark.asyncio
@@ -27,8 +36,8 @@ async def test_force_readonly_enforcement():
 
     # Test UNRESTRICTED mode
     with (
-        patch("postgres_mcp.server.current_access_mode", AccessMode.UNRESTRICTED),
-        patch("postgres_mcp.server.db_connection", mock_conn_pool),
+        patch("pgwarden_mcp.server.current_access_mode", AccessMode.UNRESTRICTED),
+        patch("pgwarden_mcp.server.registry", registry_for(mock_conn_pool)),
         patch.object(SqlDriver, "_execute_with_connection", mock_execute),
     ):
         driver = await get_sql_driver()
@@ -58,8 +67,8 @@ async def test_force_readonly_enforcement():
 
     # Test RESTRICTED mode
     with (
-        patch("postgres_mcp.server.current_access_mode", AccessMode.RESTRICTED),
-        patch("postgres_mcp.server.db_connection", mock_conn_pool),
+        patch("pgwarden_mcp.server.current_access_mode", AccessMode.RESTRICTED),
+        patch("pgwarden_mcp.server.registry", registry_for(mock_conn_pool)),
         patch.object(SqlDriver, "_execute_with_connection", mock_execute),
     ):
         driver = await get_sql_driver()

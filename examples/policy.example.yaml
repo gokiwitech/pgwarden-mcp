@@ -1,0 +1,400 @@
+# Example policy configuration for pgwarden-mcp.
+#
+# Point the server at this file with either:
+#   pgwarden-mcp --config /path/to/policy.yaml
+#   PGWARDEN_CONFIG=/path/to/policy.yaml pgwarden-mcp
+#
+# When a config file is supplied, every statement is parsed and checked against
+# the policy below before it reaches the database, and execute_sql is served by
+# the parsing driver even under --access-mode=unrestricted (so it becomes
+# read-only). When no config file is supplied the server keeps its previous
+# behavior: the single PGWARDEN_DATABASE_URI is used and nothing is restricted.
+#
+# Any dollar-brace reference (see connection_url below) is substituted from the
+# process environment at load time. A referenced variable that is not set is a
+# startup error - keep credentials out of this file and out of version control.
+#
+# Unknown keys are rejected, so a typo fails the server at startup rather than
+# silently leaving a restriction switched off. So is a rule that contradicts
+# another one on the same table, or that could never be applied at all - see
+# the require_predicate_on and "*" notes below.
+#
+# The environment variables this example expects:
+#   PGUSER, PGPASSWORD, SUPPORT_DATABASE_URI, PGWARDEN_MASK_SALT
+
+databases:
+  # The key is the alias agents see in list_databases and pass as the
+  # 'database' parameter of every tool. With more than one database configured
+  # that parameter becomes mandatory.
+  analytics:
+    # Required. A libpq connection URI. Never inline a password here.
+    connection_url: "postgresql://${PGUSER}:${PGPASSWORD}@db.internal:5432/analytics"
+
+    # --- Row guardrails -----------------------------------------------------
+    # LIMIT injected when an agent's query has none (default: 500).
+    default_row_limit: 500
+    # Hard ceiling (default: 5000). A larger literal LIMIT is clamped to this;
+    # a LIMIT that is not a plain integer literal is rejected, because it
+    # cannot be verified without running the query. Must be >= default_row_limit.
+    max_row_limit: 5000
+    # Inject or clamp a LIMIT on the SQL an agent submits through execute_sql
+    # (default: true). Only agent-supplied SQL is rewritten: the server's own
+    # analysis tools (index tuning, health checks, top queries) run through the
+    # same driver and their result sets are never truncated. Set this to false
+    # only if an agent legitimately needs unbounded results.
+    #
+    # While this is on, 'DECLARE ... CURSOR' is refused outright, over any
+    # table: a cursor has no LIMIT to clamp and its rows arrive through a later
+    # FETCH that the policy cannot bound. The error says to run the SELECT
+    # directly, with an explicit 'LIMIT n' if the default is not enough. Turn
+    # row limits off and cursors are allowed again - except over a masked
+    # column, which stays refused because masking cannot follow rows into a
+    # FETCH either.
+    enforce_row_limits: true
+
+    # --- Masking salt -------------------------------------------------------
+    # Required by the `hash` masking strategy (see mask: below); ignored by the
+    # others. Keep it out of this file - an unsalted, or shared, hash of a
+    # low-cardinality column (a phone number, a date of birth) is reversible by
+    # hashing the whole keyspace. Rotating the salt changes every hashed value.
+    # At least 8 characters; 16 or more is recommended (a shorter one logs a
+    # warning). It can also be supplied as PGWARDEN_MASK_SALT without being
+    # named here - a rule with no salt of its own falls back to that variable.
+    mask_salt: "${PGWARDEN_MASK_SALT}"
+
+    # --- Schema allowlist ---------------------------------------------------
+    # Default: ["public"]. A table reference in any other schema is rejected.
+    # Unqualified table names are treated as living in "public" (except bare
+    # pg_* names, which are treated as pg_catalog). Use ["*"] to allow every
+    # schema.
+    allowed_schemas:
+      - public
+      - reporting
+
+    # --- Table allowlist ----------------------------------------------------
+    # Default: {} - which allows nothing. Only the tables listed here can be
+    # referenced: in the FROM clause, in a JOIN, or in a subquery. Names may be
+    # bare ("orders") or schema-qualified ("reporting.daily_revenue"); a
+    # qualified name's schema must also appear in allowed_schemas.
+    #
+    # A bare key matches that table name in *any* allowed schema, so write the
+    # key schema-qualified when two schemas have a table of the same name and
+    # you only mean one of them.
+    #
+    # Use "*" as a key to allow every table in the allowed schemas. Per-table
+    # rules cannot be attached to "*": rules are matched by name, so a policy
+    # written under the "*" key would never be applied to anything, and the
+    # server rejects it at startup rather than letting it look like a
+    # restriction. Write '"*": {}' for the blanket grant with no rules.
+    #
+    # Note that views and sequences are relations too. The 'sequence' database
+    # health check reads each sequence relation directly, and a sequence is
+    # never written here. Sequences following Postgres's serial / identity
+    # naming convention are therefore allowed without being listed, as long as
+    # the owning table is: '<allowlisted_table>_<column>_seq' in an allowed
+    # schema, so 'orders_id_seq' resolves through the 'orders' key below.
+    # Anything else - a hand-created sequence, a renamed one, one owned by a
+    # table that is not allowlisted - has to be listed here, or the check skips
+    # it and says so in a trailing line naming what it could not read.
+    tables:
+      # Simplest form: allow the whole table, every column, no filters.
+      orders: {}
+
+      # Schema-qualified, because this table carries rules and more than one
+      # schema is allowed. A bare 'customers' key would apply these rules to a
+      # table of that name in ANY allowed schema, and a same-named table in
+      # 'reporting' with a different column set would slip past the exclude
+      # list below. The loader warns when it sees that pattern.
+      public.customers:
+        # --- Column rules ---------------------------------------------------
+        # mode: all      -> every column is readable (default)
+        # mode: include  -> only the columns in `list` are readable
+        # mode: exclude  -> every column except those in `list`
+        # `list` must be non-empty for include and exclude.
+        #
+        # A hidden column may not be selected, filtered on, joined on, grouped
+        # by or ordered by: a WHERE clause on it still leaks its values through
+        # which rows come back.
+        #
+        # Once a table sets include or exclude, 'SELECT *' (and 't.*', and a
+        # whole-row reference such as 'SELECT t FROM t') is refused on it, so
+        # the query must name its columns. The policy layer has no catalog, so
+        # it cannot expand a wildcard to the readable list without risking a
+        # stale expansion that silently returns a hidden column.
+        #
+        # An unqualified reference to a hidden column is also refused when the
+        # query level has more than one FROM item, because it cannot be
+        # attributed to a table without a catalog. Qualify it and it resolves.
+        #
+        # Any column named in `require_predicate_on` below must also stay readable,
+        # or the table becomes unqueryable: the filter is mandatory, and using
+        # it would be rejected. That combination is refused at startup, with an
+        # error naming the table, the column and the fix.
+        columns:
+          mode: exclude
+          list:
+            - password_hash
+            - internal_notes
+
+        # --- Required predicates ---------------------------------------------
+        # (This setting was called `required_filters` before release. A config
+        # using the old key is refused at startup with a message naming the new
+        # one - there is no deprecated alias.)
+        #
+        # Columns that every query level touching this table must constrain, so
+        # an agent cannot sweep the whole table by forgetting a WHERE clause.
+        #
+        # THIS IS A GUARDRAIL, NOT TENANT ISOLATION. Only the *shape* of the
+        # predicate is checked, never the value: 'WHERE tenant_id = 99' passes
+        # exactly as 'WHERE tenant_id = 42' does, so an agent that names another
+        # tenant's id reads that tenant's rows. For real per-tenant isolation
+        # use Postgres row-level security with a per-session SET LOCAL, or have
+        # your own code inject the predicate. Neither is what this layer does.
+        #
+        # Accepted predicates all pin the column to values the query names:
+        # '= <literal>', '= $1', 'IN (<literal>, ...)' and '= ANY/ALL (<array
+        # literal>)', with a cast around the literal allowed. Deliberately NOT
+        # accepted, because neither bounds the rows: 'IS NOT NULL' / 'IS NULL',
+        # and comparison against a subquery ('IN (SELECT ...)', '= ANY (SELECT
+        # ...)') - the agent writes that subquery too, so 'IN (SELECT tenant_id
+        # FROM tenants)' is the whole table again. A range ('> 5') is not
+        # accepted either.
+        #
+        # The predicate must be reachable through AND only: one inside OR or
+        # NOT, in an outer join's ON clause, or in a different query level does
+        # not count. An equijoin propagates the constraint
+        # ('a.tenant_id = b.tenant_id AND b.tenant_id = 5' satisfies both).
+        #
+        # A required predicate column may not also be masked: a masked column
+        # cannot be used in WHERE (see mask: below), so the mandatory predicate
+        # could never be written and every query on the table would fail. That
+        # contradiction is rejected at startup too.
+        require_predicate_on:
+          - tenant_id
+
+        # --- PII masking ----------------------------------------------------
+        # Column name -> masking rule. A masked column may still be selected -
+        # that is the point - but its values are replaced before they reach the
+        # agent. Strategy parameters may be nested under `params` or written
+        # inline beside `strategy`; both are validated at startup, so a typo
+        # here stops the server rather than surfacing mid-query.
+        #
+        # Masking applies to the SQL an agent submits through execute_sql, and
+        # only to columns the policy can attribute to this table. A masked
+        # column may therefore be selected on its own ("SELECT email",
+        # "SELECT c.email AS contact") but not wrapped in an expression:
+        # "upper(email)", "email || '@'" and "max(email)" are rejected, because
+        # the mask can no longer guarantee what the derived value reveals.
+        # count(email) is the exception - it returns a row count, not a value -
+        # but only in the target list; in a HAVING clause it is a predicate
+        # over the column like any other, and refused.
+        #
+        # A masked column may NOT be probed. Filtering, joining, grouping,
+        # partitioning, ordering or DISTINCT ON over one is rejected, because a
+        # predicate answers a guess through which rows come back
+        # ("WHERE email = 'ceo@acme.com'") and an ordering exposes the real
+        # order - neither of which the mask itself prevents. The ban follows
+        # output aliases ("SELECT email AS c ... ORDER BY c"), target-list
+        # positions ("ORDER BY 1") and a masked column re-exported from a CTE
+        # or a subquery - under its own name or renamed
+        # ("WITH c AS (SELECT email AS e FROM customers) ... WHERE c.e = 'x'").
+        # The target list is the one place a masked column is allowed, which is
+        # the point of masking.
+        #
+        # A position over a UNION / INTERSECT / EXCEPT resolves against the
+        # merged shape of its arms, so "SELECT id, email FROM customers UNION
+        # ALL SELECT id, email FROM leads ORDER BY 2" is refused too - a
+        # position is masked if EITHER arm masks it. A position behind a "*"
+        # cannot be resolved at all without a catalog, so
+        # "SELECT * FROM customers ORDER BY 2" is refused rather than guessed;
+        # name the output columns and the position resolves normally.
+        #
+        # One known gap: a comparison written in the target list
+        # ("SELECT (email = 'x') AS hit") is caught only for SQL an agent
+        # submits through execute_sql. Use columns.exclude for a column that
+        # must not be readable at all.
+        #
+        # Strategies: redact, null, hash, partial, email, phone, regex.
+        mask:
+          # aj**@gokiwi.in - the local part is hidden, the domain is kept.
+          email:
+            strategy: email
+
+          # Keeps the last 4 digits: "+1 (555) 123-4567" -> "*******4567".
+          phone:
+            strategy: phone
+            params:
+              show_last: 4
+
+          # A stable salted HMAC: equal inputs hash alike, so the client can
+          # still group or count the values it got back, while no real value is
+          # returned. The SQL cannot group or join on the column - that is
+          # rejected like any other predicate. Requires mask_salt above.
+          # `length` is in hex characters (8-64, default 12 = 48 bits); raise
+          # it for large or low-cardinality domains.
+          #
+          # `hash` buys LINKABILITY, NOT CONFIDENTIALITY: it is a deterministic
+          # pseudonym, so anyone who can get chosen values hashed under this
+          # deployment's salt - or who learns the salt - can hash a plausible
+          # keyspace offline and reverse the column. Use `redact` or `null` for
+          # anything that must stay secret. See the README's security notes.
+          national_id:
+            strategy: hash
+            params:
+              length: 16
+
+      reporting.daily_revenue: {}
+
+    # --- System catalogs ----------------------------------------------------
+    # "deny"  -> only the catalogs in allowed_system_catalogs are reachable
+    #            (default)
+    # "allow" -> all of pg_catalog and information_schema are reachable
+    system_catalog_access: deny
+
+    # Optional. When omitted, a built-in default is used that covers exactly
+    # the catalogs this server's own tools need (index/vacuum/buffer health,
+    # top queries, extension probes, object listings).
+    #
+    # Setting this key *replaces* that default rather than adding to it, so a
+    # short list here will disable the server's analysis tools. Copy the
+    # built-in list from src/pgwarden_mcp/policy/catalogs.py and edit it.
+    #
+    # A "schema.*" entry grants the rest of a schema but never the catalogs on
+    # the built-in denylist (roles and passwords, other sessions' activity, raw
+    # statistics, host based auth). An exact entry always wins, which is how a
+    # sensitive catalog is deliberately re-enabled - for example
+    # pg_stat_activity, which the "connection" database health check needs but
+    # which exposes every other session on the server. Leaving it denied costs
+    # that one check: analyze_db_health reports it as "Check failed - ..." on
+    # its own line and every other check still returns its normal output.
+    #
+    # allowed_system_catalogs:
+    #   - information_schema.*
+    #   - pg_stat_statements
+    #   - pg_stat_statements_info
+    #   - pg_stat_user_tables
+    #   - pg_stat_user_indexes
+    #   - pg_statio_user_tables
+    #   - pg_statio_user_indexes
+    #   - pg_stats             # summary columns only, see the note below
+    #   - pg_indexes
+    #   - pg_stat_replication
+    #   - pg_replication_slots
+    #   - pg_class
+    #   - pg_namespace
+    #   - pg_index
+    #   - pg_attribute
+    #   - pg_attrdef
+    #   - pg_constraint
+    #   - pg_am
+    #   - pg_type
+    #   - pg_tables
+    #   - pg_views
+    #   - pg_matviews
+    #   - pg_sequences
+    #   - pg_settings
+    #   - pg_extension
+    #   - pg_available_extensions
+    #   - pg_stat_activity     # uncomment to allow the connection health check
+    #
+    # Allowing pg_stats does not expose the sample values it carries. Its
+    # value-bearing columns - most_common_vals, most_common_elems,
+    # histogram_bounds, elem_count_histogram - are arrays of real rows copied
+    # out of the tables they describe, including out of columns hidden or
+    # masked above, so they are refused on pg_stats, pg_stats_ext and
+    # pg_stats_ext_exprs whenever any table here configures columns or mask.
+    # So is a 'SELECT *' that would expand over them. A "WHERE tablename = ..."
+    # predicate does not lift the refusal: it is agent-controlled and cannot
+    # prove which table the rows describe. The summary columns (n_distinct,
+    # null_frac, avg_width, correlation, ...) stay readable, which is what the
+    # health checks and the index advisor actually read.
+
+  # A second database. Agents select it with the 'database' parameter, whose
+  # valid values list_databases returns. Each alias gets its own connection
+  # pool, connected lazily on first use, and its own policy - nothing is
+  # shared between them, including mask_salt.
+  support:
+    connection_url: "${SUPPORT_DATABASE_URI}"
+
+    # No mask_salt here: none of the rules below use the `hash` strategy. Were
+    # one added, it would fall back to the PGWARDEN_MASK_SALT environment
+    # variable. Give each database its own salt if hashed values must not be
+    # correlated across databases.
+
+    default_row_limit: 100
+    max_row_limit: 1000
+
+    allowed_schemas:
+      - public
+
+    tables:
+      tickets:
+        # An include list is the safer default for a table that gains columns
+        # over time: a new column is hidden until it is added here.
+        columns:
+          mode: include
+          list:
+            - id
+            - tenant_id      # listed because require_predicate_on needs it
+            - subject
+            - status
+            - created_at
+            - reporter_email
+        require_predicate_on:
+          - tenant_id
+        mask:
+          reporter_email:
+            strategy: email
+            # Inline parameters are equivalent to nesting them under `params`.
+            show_first: 1
+
+      ticket_comments:
+        mask:
+          # Hide the value entirely and keep a constant in its place.
+          author_ip:
+            strategy: redact
+            params:
+              placeholder: "<redacted>"
+
+          # Drop the value: the output column is always NULL. Use this when
+          # even the presence of a value is sensitive. Quote the name - an
+          # unquoted null is a YAML null, not the strategy, and the server
+          # refuses it at startup rather than reading it as "no strategy".
+          attachment_path:
+            strategy: "null"
+
+          # Keep a prefix and/or suffix, hide the middle. Values too short to
+          # keep `min_hidden` characters hidden are masked completely, so a
+          # short value is never echoed back.
+          account_number:
+            strategy: partial
+            params:
+              show_first: 0
+              show_last: 4
+              mask_char: "*"
+              min_hidden: 1
+              # Emit a fixed number of mask characters so the value's length
+              # is hidden too. Omit for one mask character per hidden one.
+              mask_length: 6
+
+          # The escape hatch for formats the built-in strategies do not cover.
+          # `pattern` is a Python regular expression; `replacement` supports
+          # backreferences, so do not capture the part you meant to hide.
+          #
+          # A value the pattern does not match is returned UNCHANGED, so this
+          # rule scrubs account references out of free text - it does not make
+          # `body` safe. When a column must never be emitted raw, use an
+          # anchored catch-all instead: pattern "^.*$" with flags "s".
+          body:
+            strategy: regex
+            params:
+              pattern: "ACC-[0-9]{6,}"
+              replacement: "ACC-******"
+              # Supported flags: a, i, m, s, u, x (combine as one string).
+              flags: "i"
+              # 0 replaces every match; a positive number caps the count.
+              count: 0
+              # Values longer than this are fully redacted instead of being
+              # run through the pattern, since re has no timeout. Keep it low
+              # unless the pattern is provably linear.
+              max_input_length: 4096

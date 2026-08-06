@@ -1,0 +1,51 @@
+# The builder stage creates /app/.venv with `uv sync`, and `ADD . /app` runs
+# afterwards - so without this file a host-built virtualenv is copied straight
+# over it. On macOS or Windows that means Mach-O/PE binaries landing in a Linux
+# image. It is also ~195MB of build context on every build.
+.venv/
+venv/
+.python-version
+
+# Git history and CI config are not needed at runtime and should not ship
+# inside a published image.
+.git/
+.github/
+.gitignore
+
+# Tests, docs and examples are not part of the runtime image.
+# README.md and LICENSE are NOT excluded: pyproject.toml declares
+# `readme = "README.md"` and `license-files = ["LICENSE"]`, so hatchling needs
+# both present or `uv sync` fails at build time.
+tests/
+docs/
+examples/
+CLAUDE.md
+
+# Local tooling state.
+.idea/
+.vscode/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+__pycache__/
+*.py[cod]
+devenv.nix
+devenv.lock
+devenv.yaml
+.devenv/
+.direnv/
+justfile
+
+# Policy files are mounted at runtime, never baked in: they name real hosts and
+# can carry a mask salt. Keeping them out of the image also stops a stray local
+# policy.yaml from silently becoming the container's default config.
+policy.yaml
+policy.yml
+*.policy.yaml
+*.policy.yml
+
+# Never ship secrets or local env files.
+.env
+.env.*
+*.pem
+*.key

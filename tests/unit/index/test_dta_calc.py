@@ -12,11 +12,11 @@ import pytest
 import pytest_asyncio
 from pglast import parse_sql
 
-from postgres_mcp.artifacts import ExplainPlanArtifact
-from postgres_mcp.index.dta_calc import ColumnCollector
-from postgres_mcp.index.dta_calc import ConditionColumnCollector
-from postgres_mcp.index.dta_calc import DatabaseTuningAdvisor
-from postgres_mcp.index.dta_calc import IndexRecommendation
+from pgwarden_mcp.artifacts import ExplainPlanArtifact
+from pgwarden_mcp.index.dta_calc import ColumnCollector
+from pgwarden_mcp.index.dta_calc import ConditionColumnCollector
+from pgwarden_mcp.index.dta_calc import DatabaseTuningAdvisor
+from pgwarden_mcp.index.dta_calc import IndexRecommendation
 
 logger = getLogger(__name__)
 
@@ -144,7 +144,7 @@ async def test_generate_candidates(async_sql_driver, create_dta):
     global responses_index
     responses_index = 0
 
-    async def mock_execute_query(query):
+    async def mock_execute_query(query, **kwargs):
         global responses_index
         responses_index += 1
         logger.info(
@@ -168,7 +168,7 @@ async def test_generate_candidates(async_sql_driver, create_dta):
 
 @pytest.mark.asyncio
 async def test_analyze_workload(async_sql_driver, create_dta):
-    async def mock_execute_query(query):
+    async def mock_execute_query(query, **kwargs):
         logger.info(f"Query: {query}")
         if "pg_stat_statements" in query:
             return [
@@ -415,7 +415,7 @@ async def test_filter_long_text_columns(async_sql_driver, create_dta):
         ),
     ]
 
-    async def mock_execute_query(query):
+    async def mock_execute_query(query, **kwargs):
         if "information_schema.columns" in query:
             return type_query_results
         return None
@@ -1138,7 +1138,7 @@ async def test_enumerate_greedy_pareto_cost_benefit(async_sql_driver):
         return base_relation_size
 
     # Mock SQL driver execute_query method to simulate getting table size
-    async def mock_execute_query(query):
+    async def mock_execute_query(query, **kwargs):
         logger.info(f"mock_execute_query: {query}")
         if "pg_total_relation_size" in query:
             return [MockCell({"rel_size": base_relation_size})]

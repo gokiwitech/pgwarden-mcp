@@ -26,7 +26,7 @@ def create_postgres_container(version: str) -> Generator[Tuple[str, str], None, 
     # Define custom image name with HypoPG
     custom_image_name = f"postgres-hypopg:{pg_version}"
 
-    container_name = f"postgres-crystal-test-{version.replace(':', '_')}-{os.urandom(4).hex()}"
+    container_name = f"pgwarden-test-{version.replace(':', '_')}-{os.urandom(4).hex()}"
     current_dir = Path(__file__).parent.absolute()
 
     logger.info(f"Setting up PostgreSQL {pg_version} with HypoPG")
