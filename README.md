@@ -52,7 +52,7 @@ Upstream's health checks are in turn adapted from [PgHero](https://github.com/an
 The distribution is not published to PyPI or Docker Hub yet, so install from source:
 
 ```bash
-git clone https://github.com/gokiwitech/pgwarden-mcp-kiwi.git pgwarden-mcp
+git clone https://github.com/gokiwitech/pgwarden-mcp.git pgwarden-mcp
 cd pgwarden-mcp
 uv sync
 uv run pgwarden-mcp --help
@@ -741,7 +741,7 @@ Windsurf's `mcp_config.json` uses `serverUrl` instead of `url`.
 ## Development
 
 ```bash
-git clone https://github.com/gokiwitech/pgwarden-mcp-kiwi.git pgwarden-mcp
+git clone https://github.com/gokiwitech/pgwarden-mcp.git pgwarden-mcp
 cd pgwarden-mcp
 uv sync
 ```

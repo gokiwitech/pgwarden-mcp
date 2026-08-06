@@ -43,15 +43,15 @@ ARG BUILDPLATFORM
 # fork. Upstream attribution lives in LICENSE and README.md, and is repeated in
 # the org.opencontainers.image.base.name-style label below.
 #
-# The source/url labels name the GitHub repository (gokiwitech/pgwarden-mcp-kiwi);
+# The source/url labels name the GitHub repository (gokiwitech/pgwarden-mcp);
 # the Docker Hub repository published by
 # .github/workflows/docker-build-dockerhub.yml is a separate name.
 LABEL org.opencontainers.image.title="pgwarden-mcp"
 LABEL org.opencontainers.image.description="pgwarden-mcp - policy-guarded Postgres MCP server - Multi-architecture container (${TARGETPLATFORM})"
-LABEL org.opencontainers.image.source="https://github.com/gokiwitech/pgwarden-mcp-kiwi"
+LABEL org.opencontainers.image.source="https://github.com/gokiwitech/pgwarden-mcp"
 LABEL org.opencontainers.image.licenses="MIT"
 LABEL org.opencontainers.image.vendor="Kiwi"
-LABEL org.opencontainers.image.url="https://github.com/gokiwitech/pgwarden-mcp-kiwi"
+LABEL org.opencontainers.image.url="https://github.com/gokiwitech/pgwarden-mcp"
 # Upstream project this is a hard fork of (MIT).
 LABEL org.opencontainers.image.documentation="https://github.com/crystaldba/postgres-mcp"
 
