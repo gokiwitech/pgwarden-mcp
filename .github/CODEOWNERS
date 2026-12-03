@@ -1,0 +1,13 @@
+# Code owners for pgwarden-mcp (ownership agreed 2026-12-03).
+# Any ONE listed owner's approval satisfies "require code owner review".
+# GitHub uses the LAST matching line. A team needs Write+ here or it is silently ignored:
+#   gh api repos/gokiwitech/pgwarden-mcp/codeowners/errors
+# Changing this file needs platform-admins approval (last line).
+
+*                      @gokiwitech/platform
+
+# Workflows, actions, deploy config (ops/: helm values per env) and this file decide
+# what reaches prod: platform reviews them.
+/.github/             @gokiwitech/platform @gokiwitech/platform-admins
+/ops/                 @gokiwitech/platform @gokiwitech/platform-admins
+/.github/CODEOWNERS   @gokiwitech/platform-admins
